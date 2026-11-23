@@ -123,6 +123,10 @@ def _render(candidate: dict[str, Any], neighbours: list[dict[str, Any]], n: int)
     return "\n".join(lines)
 
 
+def _existing_id_allowed(existing_id, valid_ids) -> bool:
+    return existing_id in valid_ids
+
+
 def _judge(
     pairs: list[tuple[int, dict[str, Any], list[dict[str, Any]]]],
     inference_id: str,
@@ -132,20 +136,27 @@ def _judge(
 ) -> dict[int, dict[str, Any]]:
     """One batched call covering every ambiguous candidate."""
     blocks = "\n\n".join(_render(c, nb, n) for n, c, nb in pairs)
-    try:
-        raw = complete_chat(
-            inference_id=inference_id,
-            messages=[{"role": "user", "content": _JUDGE_PROMPT % {"blocks": blocks}}],
-            max_completion_tokens=1024,
-            elasticsearch_url=elasticsearch_url,
-            api_key=api_key,
-        )
-        text = raw.strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?", "", text, count=1).strip()
-            text = re.sub(r"```$", "", text, count=1).strip()
-        parsed = json.loads(text)
-    except Exception:  # noqa: BLE001
+    parsed = None
+    for _json_attempt in range(2):
+        try:
+            raw = complete_chat(
+                inference_id=inference_id,
+                messages=[{"role": "user", "content": _JUDGE_PROMPT % {"blocks": blocks}}],
+                max_completion_tokens=1024,
+                elasticsearch_url=elasticsearch_url,
+                api_key=api_key,
+            )
+            text = raw.strip()
+            if text.startswith("```"):
+                text = re.sub(r"^```(?:json)?", "", text, count=1).strip()
+                text = re.sub(r"```$", "", text, count=1).strip()
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("verdicts", []), list):
+                raise ValueError("invalid verdicts")
+            break
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+    if parsed is None:
         # Undecided means keep. A missed duplicate is recoverable; discarding a
         # genuine fact because a judge call failed is not.
         logger.warning("dedup: judge call failed, keeping all candidates", exc_info=True)
@@ -217,7 +228,7 @@ def deduplicate(
             existing_id = verdict.get("existing_id")
             valid_ids = {h["id"] for h in neighbours}
 
-            if decision == "duplicate" and existing_id in valid_ids:
+            if decision == "duplicate" and _existing_id_allowed(existing_id, valid_ids):
                 dropped.append({**fact, "_duplicate_of": existing_id, "_reason": "judged duplicate"})
                 continue
 
@@ -226,7 +237,7 @@ def deduplicate(
             # hide an unrelated fact from every future recall.
             if (
                 decision == "update"
-                and existing_id in valid_ids
+                and _existing_id_allowed(existing_id, valid_ids)
                 and not fact.get("supersedes_id")
             ):
                 fact = {**fact, "supersedes_id": existing_id, "contradiction": "natural"}

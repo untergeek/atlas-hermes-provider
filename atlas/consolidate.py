@@ -310,6 +310,68 @@ def _extract_json(text: str) -> dict[str, Any]:
         raise
 
 
+def _consolidation_response_format(episode_ids, existing_ids) -> dict:
+    fact = {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "supporting_episode_ids": {"type": "array", "items": {"type": "string"}},
+            "supersedes_id": {"type": ["string", "null"]},
+        },
+    }
+    if episode_ids:
+        fact["properties"]["supporting_episode_ids"]["items"]["enum"] = list(episode_ids)
+    if existing_ids:
+        fact["properties"]["supersedes_id"]["enum"] = list(existing_ids) + [None]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "atlas_consolidation",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "new_facts": {"type": "array", "items": fact},
+                    "new_procedures": {"type": "array"},
+                    "procedural_updates": {"type": "array"},
+                },
+            },
+        },
+    }
+
+
+def _apply_fact_allow_lists(parsed, episode_ids, existing_ids) -> dict:
+    if not isinstance(parsed, dict):
+        raise ValueError("consolidation JSON is not an object")
+    facts = parsed.get("new_facts", [])
+    if facts is None:
+        facts = []
+    if not isinstance(facts, list):
+        raise ValueError("new_facts is not a list")
+    allowed_eps = set(episode_ids)
+    allowed_old = set(existing_ids)
+    kept = []
+    for fact in facts:
+        if not isinstance(fact, dict):
+            continue
+        supersedes = fact.get("supersedes_id")
+        if supersedes not in (None, "") and supersedes not in allowed_old:
+            continue
+        cited = fact.get("supporting_episode_ids") or []
+        if not isinstance(cited, list) or any(eid not in allowed_eps for eid in cited):
+            continue
+        kept.append(fact)
+    out = dict(parsed)
+    out["new_facts"] = kept
+    return out
+
+
+def _http_status(exc) -> int | None:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None) if response is not None else None
+    return int(status) if status is not None else None
+
+
 def consolidate(
     es: Elasticsearch,
     *,
@@ -412,37 +474,58 @@ def consolidate(
 
     chat_url = elasticsearch_url if elasticsearch_url is not None else os.environ["ELASTICSEARCH_URL"]
     chat_key = api_key if api_key is not None else os.environ["ELASTIC_API_KEY"]
-    raw = complete_chat(
-        inference_id=inference_id,
-        messages=[{"role": "user", "content": prompt}],
-        elasticsearch_url=chat_url,
-        api_key=chat_key,
-        # 2048 was not enough: a backlog of episodes produces ten-plus facts
-        # and multi-step procedures, and the response was being cut off
-        # mid-object, so the whole pass was discarded as "bad_json" and every
-        # fact in it was lost silently. With the watermark active a normal turn
-        # yields a fraction of this, but the ceiling has to cover the catch-up
-        # case and the legacy fallback path.
-        max_completion_tokens=CONSOLIDATION_MAX_TOKENS,
-    )
-
-    try:
-        parsed = _extract_json(raw)
-    except json.JSONDecodeError as exc:
-        # Distinguish a truncated response from genuinely malformed output;
-        # they have completely different fixes and used to look identical.
-        truncated = bool(raw) and not raw.rstrip().endswith(("}", "```"))
-        logger.warning(
+    episode_ids = [e["id"] for e in episodes if e.get("id")]
+    existing_ids = [row["id"] for row in existing if row.get("id")]
+    response_format = _consolidation_response_format(episode_ids, existing_ids)
+    use_format = True
+    parsed = None
+    last_error = None
+    last_raw = ""
+    json_attempts = 0
+    while json_attempts < 2:
+        call = {
+            "inference_id": inference_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "elasticsearch_url": chat_url,
+            "api_key": chat_key,
+            # 2048 was not enough: a backlog of episodes produces ten-plus facts
+            # and multi-step procedures, and the response was being cut off
+            # mid-object, so the whole pass was discarded as "bad_json" and every
+            # fact in it was lost silently. With the watermark active a normal turn
+            # yields a fraction of this, but the ceiling has to cover the catch-up
+            # case and the legacy fallback path.
+            "max_completion_tokens": CONSOLIDATION_MAX_TOKENS,
+        }
+        if use_format:
+            call["response_format"] = response_format
+        try:
+            raw = complete_chat(**call)
+        except Exception as exc:
+            if use_format and _http_status(exc) == 400:
+                logger.warning(
+                    "consolidate: response_format rejected (HTTP 400); retrying prompt-only"
+                )
+                use_format = False
+                continue
+            raise
+        json_attempts += 1
+        last_raw = raw or ""
+        try:
+            parsed = _apply_fact_allow_lists(_extract_json(raw), episode_ids, existing_ids)
+            break
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_error = exc
+            parsed = None
+    if parsed is None:
+        logger.error(
             "consolidate: %s from LLM (%s chars): %s",
-            "TRUNCATED response — raise CONSOLIDATION_MAX_TOKENS" if truncated
-            else "malformed JSON",
-            len(raw),
-            exc,
+            "malformed JSON",
+            len(last_raw),
+            last_error,
         )
-        logger.debug("consolidate: raw output was %r", raw)
         return {
             "candidates": [], "created": [], "dry_run": dry_run,
-            "error": "truncated" if truncated else "bad_json",
+            "error": "bad_json",
         }
 
     candidates: list[dict[str, Any]] = parsed.get("new_facts", []) or []

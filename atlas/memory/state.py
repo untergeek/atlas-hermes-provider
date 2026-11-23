@@ -35,6 +35,7 @@ from typing import Any
 from elasticsearch import AuthorizationException, Elasticsearch, NotFoundError
 
 from .constants import INDEX_EPISODIC, INDEX_STATE
+from .operations import retry_call
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,7 @@ def get_watermark(es: Elasticsearch, user_id: str) -> str | None:
     not errors; the caller decides what to do about it.
     """
     try:
-        doc = es.get(index=INDEX_STATE, id=user_id, source=True)
+        doc = retry_call(lambda: es.get(index=INDEX_STATE, id=user_id, source=True))
     except NotFoundError:
         # Index exists, no watermark for this user yet. Normal for a new user.
         return None
@@ -151,7 +152,7 @@ def episodes_since(
     are order-dependent and both were previously being shown the events
     newest-first.
     """
-    resp = es.search(
+    resp = retry_call(lambda: es.search(
         index=INDEX_EPISODIC,
         body={
             "size": limit,
@@ -166,7 +167,7 @@ def episodes_since(
             "sort": [{"timestamp": "asc"}],
             "_source": {"excludes": ["semantic_content"]},
         },
-    )
+    ))
     return [
         {"id": h["_id"], "source": h["_source"]}
         for h in resp["hits"]["hits"]
@@ -191,7 +192,7 @@ def episodes_before(
     Fetched newest-first so the `limit` most recent are the ones selected, then
     reversed, because the consolidation prompt reasons about event order.
     """
-    resp = es.search(
+    resp = retry_call(lambda: es.search(
         index=INDEX_EPISODIC,
         body={
             "size": limit,
@@ -206,7 +207,7 @@ def episodes_before(
             "sort": [{"timestamp": "desc"}],
             "_source": {"excludes": ["semantic_content"]},
         },
-    )
+    ))
     rows = [
         {"id": h["_id"], "source": h["_source"]}
         for h in resp["hits"]["hits"]
