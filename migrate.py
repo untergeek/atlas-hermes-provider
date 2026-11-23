@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import statistics
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -368,6 +369,113 @@ def main(argv=None, transport=None, writer=None, es=None, ov_transport=None):
     json.dump(summary, sys.stdout)
     sys.stdout.write("\n")
     return 0
+
+
+PARITY_QUERIES = (
+    "last-run",
+    "memory",
+    "session",
+    "finding",
+    "Hermes",
+    "agent",
+    "spec",
+    "project",
+    "viking",
+    "research",
+    "migration",
+    "approval",
+    "reviewer",
+    "oCIS",
+    "Velero",
+)
+
+
+def hit_rate(left, right):
+    return len(set(left) & set(right)) / 10
+
+
+def _ranks(items):
+    if items and isinstance(items[0], tuple):
+        ids = [item[0] for item in items]
+        scores = [item[1] for item in items]
+        order = sorted(range(len(ids)), key=lambda i: (-scores[i], i))
+        ranks = {}
+        index = 0
+        while index < len(ids):
+            end = index
+            while end + 1 < len(ids) and scores[order[end + 1]] == scores[order[index]]:
+                end += 1
+            average = (index + 1 + end + 1) / 2
+            for cursor in range(index, end + 1):
+                ranks[ids[order[cursor]]] = average
+            index = end + 1
+        return ids, ranks
+    ids = list(items)
+    return ids, {item: index + 1 for index, item in enumerate(ids)}
+
+
+def _pearson(xs, ys):
+    count = len(xs)
+    mean_x = sum(xs) / count
+    mean_y = sum(ys) / count
+    dx = [value - mean_x for value in xs]
+    dy = [value - mean_y for value in ys]
+    num = sum(left * right for left, right in zip(dx, dy))
+    den = (sum(value * value for value in dx) * sum(value * value for value in dy)) ** 0.5
+    if den == 0:
+        return 0.0
+    return num / den
+
+
+def spearman(left, right):
+    left_ids, left_ranks = _ranks(left)
+    right_ids, right_ranks = _ranks(right)
+    ids = [item for item in left_ids if item in right_ranks]
+    if len(ids) < 2:
+        return None
+    xs = [left_ranks.get(item, len(left_ids) + 1) for item in ids]
+    ys = [right_ranks.get(item, len(right_ids) + 1) for item in ids]
+    return _pearson(xs, ys)
+
+
+def latency_p50(yantrikdb_ms, atlas_ms):
+    return {
+        "yantrikdb_ms": statistics.median(yantrikdb_ms),
+        "atlas_ms": statistics.median(atlas_ms),
+    }
+
+
+def regression_queries(rows):
+    return [(row["query"], row["hit_rate"]) for row in rows if row["hit_rate"] < 0.5]
+
+
+def mean_hit_rate(rates):
+    return sum(rates) / len(rates)
+
+
+def build_parity_report(metrics):
+    by_query = {row["query"]: row for row in metrics["queries"]}
+    ordered = [by_query[query] for query in PARITY_QUERIES]
+    mean = mean_hit_rate([row["hit_rate"] for row in ordered])
+    lines = ["mean hit-rate: " + format(mean, ".4f")]
+    lines.append(
+        "yantrikdb_ms: " + format(latency_p50(
+            [row["yantrikdb_ms"] for row in ordered],
+            [row["atlas_ms"] for row in ordered],
+        )["yantrikdb_ms"], ".4f")
+    )
+    lines.append(
+        "atlas_ms: " + format(latency_p50(
+            [row["yantrikdb_ms"] for row in ordered],
+            [row["atlas_ms"] for row in ordered],
+        )["atlas_ms"], ".4f")
+    )
+    for row in ordered:
+        lines.append(row["query"] + " " + format(row["hit_rate"], ".4f"))
+    lines.append("regression list")
+    for query, rate in regression_queries(ordered):
+        lines.append(query + " " + format(rate, ".4f"))
+    return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":
