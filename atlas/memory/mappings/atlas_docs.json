@@ -1,0 +1,17 @@
+{
+  "mappings": {
+    "properties": {
+      "document_id": { "type": "keyword" },
+      "user_id": { "type": "keyword" },
+      "text": {
+        "type": "text",
+        "copy_to": "semantic_content"
+      },
+      "semantic_content": {
+        "type": "semantic_text",
+        "inference_id": ".jina-embeddings-v5-text-small"
+      },
+      "metadata": { "type": "flattened" }
+    }
+  }
+}
