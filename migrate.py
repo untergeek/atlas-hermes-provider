@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -226,11 +227,93 @@ def write_docs(es, uris, user_id, transport):
     return {"skipped": skipped}
 
 
+def iso_created_at(epoch):
+    return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
+
+
+def fetch_conflicts(transport):
+    base = os.environ.get("YANTRIKDB_URL", "").rstrip("/")
+    token = os.environ.get("YANTRIKDB_TOKEN", "")
+    url = base + "/v1/conflicts"
+    headers = {"Authorization": "Bearer " + token}
+    status, payload = _retry(lambda: transport("GET", url, headers, None))
+    if status != 200 or not isinstance(payload, dict):
+        return []
+    return payload.get("conflicts") or []
+
+
+def kept_conflicts(pairs, rids):
+    kept = []
+    for pair in pairs:
+        memory_a = pair.get("memory_a")
+        memory_b = pair.get("memory_b")
+        if memory_a in rids and memory_b in rids:
+            kept.append(
+                {
+                    "conflict_id": pair.get("conflict_id"),
+                    "memory_a": memory_a,
+                    "memory_b": memory_b,
+                }
+            )
+    return kept
+
+
+def memory_document(record, user_id, conflicts_for_rid):
+    text = record.get("text") or ""
+    copied = ref_summary([text])["copied"]
+    incoming = record.get("metadata") or {}
+    metadata = {
+        "certainty": record.get("certainty"),
+        "migrated_from": "yantrikdb",
+        "source_rid": record["rid"],
+    }
+    if len(copied) == 1:
+        metadata["viking_uri"] = copied[0]
+        metadata["document_id"] = document_id_for(user_id, copied[0])
+    elif len(copied) > 1:
+        metadata["viking_uris"] = list(copied)
+        metadata["document_ids"] = [document_id_for(user_id, uri) for uri in copied]
+    if "session_id" in incoming:
+        metadata["session_id"] = incoming["session_id"]
+    if "consolidated_from" in incoming:
+        metadata["consolidated_from"] = incoming["consolidated_from"]
+    if conflicts_for_rid:
+        metadata["conflicts"] = conflicts_for_rid
+    document = {
+        "user_id": user_id,
+        "text": text,
+        "created_at": iso_created_at(record["created_at"]),
+        "metadata": metadata,
+    }
+    return document
+
+
+def write_memories(es, records, user_id, transport):
+    rids = {rec["rid"] for rec in records}
+    kept = kept_conflicts(fetch_conflicts(transport), rids)
+    by_rid = {rid: [] for rid in rids}
+    for pair in kept:
+        by_rid[pair["memory_a"]].append(pair)
+        by_rid[pair["memory_b"]].append(pair)
+    for rec in records:
+        rid = rec["rid"]
+        document = memory_document(rec, user_id, by_rid.get(rid) or [])
+        _retry(lambda rid=rid, document=document: es.index(index="atlas_memory_semantic", id=rid, document=document))
+    return {"conflict_pairs": len(kept)}
+
+
+def run_writes(es, records, user_id, ov_transport, yd_transport):
+    copied = ref_summary([rec.get("text") or "" for rec in records])["copied"]
+    write_docs(es, copied, user_id, ov_transport)
+    return write_memories(es, records, user_id, yd_transport)
+
+
 def stub_writer(records):
     return None
 
 
 def main(argv=None, transport=None, writer=None, es=None, ov_transport=None):
+    injected_transport = transport is not None
     args = build_parser().parse_args(argv)
     if transport is None:
         transport = requests_transport
@@ -247,11 +330,26 @@ def main(argv=None, transport=None, writer=None, es=None, ov_transport=None):
         preview = records[: args.limit]
     refs = ref_summary([rec.get("text") or "" for rec in records])
     writes = 0
+    conflict_pairs = None
     if args.execute:
+        if es is None and not injected_transport:
+            from elasticsearch import Elasticsearch
+
+            es = Elasticsearch(
+                hosts=[os.environ["ELASTICSEARCH_URL"]],
+                api_key=os.environ["ELASTIC_API_KEY"],
+            )
         if es is not None:
             init_atlas_docs(es)
-            write_docs(es, refs["copied"], args.user_id, ov_transport or transport)
-        writer(records)
+            conflict_pairs = run_writes(
+                es,
+                records,
+                args.user_id,
+                ov_transport or transport,
+                transport,
+            )["conflict_pairs"]
+        else:
+            writer(records)
         writes = 1
     summary = {
         "dry-run": args.dry_run,
@@ -265,6 +363,8 @@ def main(argv=None, transport=None, writer=None, es=None, ov_transport=None):
         "unique": refs["unique"],
         "short_form": refs["short_form"],
     }
+    if conflict_pairs is not None:
+        summary["conflict_pairs"] = conflict_pairs
     json.dump(summary, sys.stdout)
     sys.stdout.write("\n")
     return 0
