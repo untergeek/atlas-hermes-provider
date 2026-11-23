@@ -64,12 +64,15 @@ class CliTests(unittest.TestCase):
             else:
                 os.environ[key] = value
 
-    def _run(self, argv, transport, writer):
+    def _run(self, argv, transport, writer, floors=None):
         from migrate import main
 
         buf = StringIO()
+        kwargs = {"transport": transport, "writer": writer}
+        if floors is not None:
+            kwargs["floors"] = floors
         with redirect_stdout(buf):
-            rc = main(argv, transport=transport, writer=writer)
+            rc = main(argv, **kwargs)
         return rc, json.loads(buf.getvalue()), transport, writer
 
     def test_help_lists_flags_without_env(self):
@@ -119,6 +122,7 @@ class CliTests(unittest.TestCase):
             ["--namespace", NS, "--user-id", "chief-of-staff", "--execute"],
             Transport(),
             Writer(),
+            floors={"rids": 5, "chars": 0, "occurrences": 0, "unique": 0},
         )
         self.assertEqual(rc, 0)
         self.assertEqual(len(writer.calls), 1)

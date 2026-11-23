@@ -240,6 +240,9 @@ class ParityTests(unittest.TestCase):
             def create(self, index, body):
                 return None
 
+            def get(self, index, id):
+                return {"_source": {"metadata": {"content_sha256": "stale"}}}
+
             def index(self, index, id, document):
                 self.index_calls.append(index)
                 order.append(index)
@@ -262,6 +265,7 @@ class ParityTests(unittest.TestCase):
                     transport=transport,
                     es=es,
                     recall=recall,
+                    floors={"rids": 1, "chars": 5, "occurrences": 0, "unique": 0},
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(len(uploads), 1)

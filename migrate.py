@@ -14,6 +14,12 @@ from urllib.parse import urlencode
 logger = logging.getLogger(__name__)
 OVERSIZE = 8 * 1024 * 1024
 INDEX_DOCS = "atlas_docs"
+DEFAULT_FLOORS = {
+    "rids": 525,
+    "chars": 945350,
+    "occurrences": 586,
+    "unique": 454,
+}
 MAPPINGS_DIR = Path(__file__).resolve().parent / "atlas" / "memory" / "mappings"
 URI_RE = re.compile("viking://[^\\s\"')\\]}>]+")
 RSTRIP = "\"{}()[]<>\\\"'.,;:!?"
@@ -44,6 +50,7 @@ TERMS = (
 
 def build_parser():
     parser = argparse.ArgumentParser(prog="migrate.py")
+    parser.add_argument("command", nargs="?", choices=("init",))
     parser.add_argument("--namespace", default="chief-of-staff:hermes:default")
     parser.add_argument("--user-id", default="chief-of-staff")
     parser.add_argument("--limit", type=int)
@@ -61,6 +68,10 @@ def requests_transport(method, url, headers, body):
         resp = requests.post(url, headers=headers, json=body, timeout=30)
     else:
         raise SystemExit(1)
+    if resp.status_code in (429, 503):
+        exc = requests.HTTPError(f"HTTP {resp.status_code} for {url}", response=resp)
+        exc.status_code = resp.status_code
+        raise exc
     payload = None
     if resp.content:
         try:
@@ -95,7 +106,9 @@ def enumerate_records(namespace, base, token, transport, terms):
     recall_url = base + "/v1/recall"
     for term in terms:
         body = {"query": term, "namespace": namespace, "top_k": 50}
-        status, payload = _retry(lambda: transport("POST", recall_url, headers, body))
+        status, payload = _retry(
+            lambda body=body: transport("POST", recall_url, headers, body)
+        )
         if status != 200:
             raise SystemExit(1)
         results = payload.get("results") if isinstance(payload, dict) else None
@@ -268,6 +281,7 @@ def memory_document(record, user_id, conflicts_for_rid):
         "certainty": record.get("certainty"),
         "migrated_from": "yantrikdb",
         "source_rid": record["rid"],
+        "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
     }
     if len(copied) == 1:
         metadata["viking_uri"] = copied[0]
@@ -291,6 +305,8 @@ def memory_document(record, user_id, conflicts_for_rid):
 
 
 def write_memories(es, records, user_id, transport):
+    from elasticsearch import NotFoundError
+
     rids = {rec["rid"] for rec in records}
     kept = kept_conflicts(fetch_conflicts(transport), rids)
     by_rid = {rid: [] for rid in rids}
@@ -300,7 +316,24 @@ def write_memories(es, records, user_id, transport):
     for rec in records:
         rid = rec["rid"]
         document = memory_document(rec, user_id, by_rid.get(rid) or [])
-        _retry(lambda rid=rid, document=document: es.index(index="atlas_memory_semantic", id=rid, document=document))
+        digest = document["metadata"]["content_sha256"]
+        try:
+            got = _retry(
+                lambda rid=rid: es.get(index="atlas_memory_semantic", id=rid)
+            )
+        except NotFoundError:
+            got = None
+        existing_hash = None
+        if got is not None:
+            source = got.get("_source") or {}
+            existing_hash = (source.get("metadata") or {}).get("content_sha256")
+        if existing_hash == digest:
+            continue
+        _retry(
+            lambda rid=rid, document=document: es.index(
+                index="atlas_memory_semantic", id=rid, document=document
+            )
+        )
     return {"conflict_pairs": len(kept)}
 
 
@@ -314,9 +347,29 @@ def stub_writer(records):
     return None
 
 
-def main(argv=None, transport=None, writer=None, es=None, ov_transport=None, recall=None):
+def main(
+    argv=None,
+    transport=None,
+    writer=None,
+    es=None,
+    ov_transport=None,
+    recall=None,
+    floors=None,
+):
     injected_transport = transport is not None
     args = build_parser().parse_args(argv)
+    if args.command == "init":
+        if es is None:
+            from elasticsearch import Elasticsearch
+
+            es = Elasticsearch(
+                hosts=[os.environ["ELASTICSEARCH_URL"]],
+                api_key=os.environ["ELASTIC_API_KEY"],
+            )
+        init_atlas_docs(es)
+        json.dump({"command": "init", "index": INDEX_DOCS, "status": "ok"}, sys.stdout)
+        sys.stdout.write("\n")
+        return 0
     if transport is None:
         transport = requests_transport
     if writer is None:
@@ -330,10 +383,55 @@ def main(argv=None, transport=None, writer=None, es=None, ov_transport=None, rec
         preview = records
     else:
         preview = records[: args.limit]
-    refs = ref_summary([rec.get("text") or "" for rec in records])
-    writes = 0
-    conflict_pairs = None
+    texts = [rec.get("text") or "" for rec in records]
+    refs = ref_summary(texts)
+    total_chars = sum(len(text) for text in texts)
+    active_floors = dict(DEFAULT_FLOORS)
+    if floors is not None:
+        active_floors.update(floors)
+    counts = {
+        "rids": len(records),
+        "chars": total_chars,
+        "occurrences": refs["occurrences"],
+        "unique": refs["unique"],
+    }
+    floor_block = {
+        metric: {
+            "value": counts[metric],
+            "floor": active_floors[metric],
+            "ok": counts[metric] >= active_floors[metric],
+        }
+        for metric in ("rids", "chars", "occurrences", "unique")
+    }
+    summary = {
+        "dry-run": args.dry_run,
+        "writes": 0,
+        "preview": [rec["rid"] for rec in preview],
+        "rids": [rec["rid"] for rec in records],
+        "new_rids": series,
+        "plateau": (series[-1] < 10) if series else None,
+        "records_fallback": "recall_union" if fallback else None,
+        "chars": total_chars,
+        "occurrences": refs["occurrences"],
+        "unique": refs["unique"],
+        "short_form": refs["short_form"],
+        "floor": floor_block,
+    }
     if args.execute:
+        failing = [
+            metric
+            for metric in ("rids", "chars", "occurrences", "unique")
+            if not floor_block[metric]["ok"]
+        ]
+        if failing:
+            details = ", ".join(
+                f"{m}={floor_block[m]['value']} < {floor_block[m]['floor']}"
+                for m in failing
+            )
+            sys.stderr.write(f"floor check failed: {details}\n")
+            json.dump(summary, sys.stdout)
+            sys.stdout.write("\n")
+            return 1
         if es is None and not injected_transport:
             from elasticsearch import Elasticsearch
 
@@ -343,7 +441,7 @@ def main(argv=None, transport=None, writer=None, es=None, ov_transport=None, rec
             )
         if es is not None:
             init_atlas_docs(es)
-            conflict_pairs = run_writes(
+            summary["conflict_pairs"] = run_writes(
                 es,
                 records,
                 args.user_id,
@@ -353,21 +451,7 @@ def main(argv=None, transport=None, writer=None, es=None, ov_transport=None, rec
             _finish_parity(es, args.namespace, args.user_id, transport, ov_transport, recall)
         else:
             writer(records)
-        writes = 1
-    summary = {
-        "dry-run": args.dry_run,
-        "writes": writes,
-        "preview": [rec["rid"] for rec in preview],
-        "rids": [rec["rid"] for rec in records],
-        "new_rids": series,
-        "plateau": (series[-1] < 10) if series else None,
-        "records_fallback": "recall_union" if fallback else None,
-        "occurrences": refs["occurrences"],
-        "unique": refs["unique"],
-        "short_form": refs["short_form"],
-    }
-    if conflict_pairs is not None:
-        summary["conflict_pairs"] = conflict_pairs
+        summary["writes"] = 1
     json.dump(summary, sys.stdout)
     sys.stdout.write("\n")
     return 0
@@ -512,7 +596,9 @@ def run_parity(es, namespace, user_id, transport, recall=None):
             lambda body=body: transport("POST", url, headers, body)
         )
         yantrikdb_ms = (time.perf_counter() - started) * 1000.0
-        results = payload.get("results") if isinstance(payload, dict) else None
+        if status != 200 or not isinstance(payload, dict):
+            raise RuntimeError(f"parity recall failed: status={status}")
+        results = payload.get("results")
         rids = [rec["rid"] for rec in results or []]
         started = time.perf_counter()
         hits = _retry(
@@ -540,7 +626,10 @@ def _upload_report(report, transport):
     url = base + "/api/v1/content/write"
     headers = {"Authorization": "Bearer " + token}
     body = {"uri": PARITY_URI, "content": report, "mode": "replace"}
-    return _retry(lambda: transport("POST", url, headers, body))
+    status, payload = _retry(lambda: transport("POST", url, headers, body))
+    if status != 200 or not isinstance(payload, dict) or payload.get("status") != "ok":
+        raise RuntimeError(f"parity report upload failed: status={status}")
+    return status, payload
 
 
 def _finish_parity(es, namespace, user_id, transport, ov_transport, recall):
