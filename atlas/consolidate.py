@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import Any
 
@@ -317,6 +318,8 @@ def consolidate(
     dry_run: bool = False,
     inference_id: str = LLM_INFERENCE_ID_FAST,
     assistant_context: str | None = None,
+    elasticsearch_url: str | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Run one consolidation pass for a user.
 
@@ -407,9 +410,13 @@ def consolidate(
         "assistant_context": (assistant_context or "").strip() or "(none)",
     }
 
+    chat_url = elasticsearch_url if elasticsearch_url is not None else os.environ["ELASTICSEARCH_URL"]
+    chat_key = api_key if api_key is not None else os.environ["ELASTIC_API_KEY"]
     raw = complete_chat(
         inference_id=inference_id,
         messages=[{"role": "user", "content": prompt}],
+        elasticsearch_url=chat_url,
+        api_key=chat_key,
         # 2048 was not enough: a backlog of episodes produces ten-plus facts
         # and multi-step procedures, and the response was being cut off
         # mid-object, so the whole pass was discarded as "bad_json" and every
@@ -452,7 +459,8 @@ def consolidate(
     # which removes that cliff and catches contradictions that share no
     # vocabulary with the fact they contradict.
     candidates, duplicates, linked = deduplicate(
-        es, user_id=user_id, candidates=candidates, inference_id=inference_id
+        es, user_id=user_id, candidates=candidates, inference_id=inference_id,
+        elasticsearch_url=chat_url, api_key=chat_key,
     )
     if duplicates:
         logger.info(

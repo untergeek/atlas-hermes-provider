@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import Any
 
@@ -125,6 +126,9 @@ def _render(candidate: dict[str, Any], neighbours: list[dict[str, Any]], n: int)
 def _judge(
     pairs: list[tuple[int, dict[str, Any], list[dict[str, Any]]]],
     inference_id: str,
+    *,
+    elasticsearch_url: str,
+    api_key: str,
 ) -> dict[int, dict[str, Any]]:
     """One batched call covering every ambiguous candidate."""
     blocks = "\n\n".join(_render(c, nb, n) for n, c, nb in pairs)
@@ -133,6 +137,8 @@ def _judge(
             inference_id=inference_id,
             messages=[{"role": "user", "content": _JUDGE_PROMPT % {"blocks": blocks}}],
             max_completion_tokens=1024,
+            elasticsearch_url=elasticsearch_url,
+            api_key=api_key,
         )
         text = raw.strip()
         if text.startswith("```"):
@@ -159,6 +165,8 @@ def deduplicate(
     user_id: str,
     candidates: list[dict[str, Any]],
     inference_id: str = LLM_INFERENCE_ID_FAST,
+    elasticsearch_url: str | None = None,
+    api_key: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Resolve candidates against their nearest existing facts.
 
@@ -198,7 +206,11 @@ def deduplicate(
         ambiguous.append((len(ambiguous) + 1, fact, neighbours))
 
     if ambiguous:
-        verdicts = _judge(ambiguous, inference_id)
+        chat_url = elasticsearch_url if elasticsearch_url is not None else os.environ["ELASTICSEARCH_URL"]
+        chat_key = api_key if api_key is not None else os.environ["ELASTIC_API_KEY"]
+        verdicts = _judge(
+            ambiguous, inference_id, elasticsearch_url=chat_url, api_key=chat_key,
+        )
         for n, fact, neighbours in ambiguous:
             verdict = verdicts.get(n) or {}
             decision = str(verdict.get("decision") or "distinct").lower()

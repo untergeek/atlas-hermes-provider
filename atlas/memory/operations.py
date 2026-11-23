@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Literal
@@ -42,6 +43,59 @@ from .constants import (
 )
 
 logger = logging.getLogger(__name__)
+
+MAX_RETRIES = 3
+_RETRYABLE_STATUS = frozenset({429, 503})
+
+
+class TransientError(Exception):
+    """Retryable 429/503 call exhausted MAX_RETRIES."""
+
+
+def _status_of(exc: BaseException) -> int | None:
+    meta = getattr(exc, "meta", None)
+    if meta is not None and getattr(meta, "status", None) is not None:
+        return int(meta.status)
+    response = getattr(exc, "response", None)
+    if response is not None and getattr(response, "status_code", None) is not None:
+        return int(response.status_code)
+    status = getattr(exc, "status_code", None)
+    return int(status) if status is not None else None
+
+
+def _headers_of(exc: BaseException):
+    meta = getattr(exc, "meta", None)
+    if meta is not None and getattr(meta, "headers", None) is not None:
+        return meta.headers
+    response = getattr(exc, "response", None)
+    if response is not None and getattr(response, "headers", None) is not None:
+        return response.headers
+    return getattr(exc, "headers", None)
+
+
+def _retry_after_seconds(exc: BaseException) -> float:
+    headers = _headers_of(exc)
+    raw = headers.get("Retry-After") if headers is not None else None
+    if raw is None:
+        return 0.0
+    return float(raw)
+
+
+def retry_call(fn):
+    """Call fn, retrying 429/503 up to MAX_RETRIES. Honours Retry-After."""
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except Exception as exc:
+            status = _status_of(exc)
+            if status not in _RETRYABLE_STATUS or attempt >= MAX_RETRIES:
+                if status in _RETRYABLE_STATUS:
+                    raise TransientError(str(exc)) from exc
+                raise
+            time.sleep(_retry_after_seconds(exc))
+            attempt += 1
+
 
 MemoryType = Literal["episodic", "semantic", "procedural"]
 
@@ -114,6 +168,7 @@ def write_memory(
     valid_from: str | None = None,
     valid_to: str | None = None,
     refresh: bool = False,
+    idempotency_key: str | None = None,
 ) -> dict[str, str]:
     """Insert a memory document.
 
@@ -130,7 +185,10 @@ def write_memory(
     preference change) are written at full confidence.
     """
     index = _index_for(memory_type)
-    doc_id = str(uuid.uuid4())
+    if idempotency_key:
+        doc_id = str(uuid.uuid5(uuid.NAMESPACE_URL, idempotency_key))
+    else:
+        doc_id = str(uuid.uuid4())
     now = _now_iso()
     doc: dict[str, Any] = {"user_id": user_id}
 
@@ -188,7 +246,11 @@ def write_memory(
             metadata=metadata or {},
         )
 
-    es.index(index=index, id=doc_id, document=doc, refresh=refresh)
+    index_call = lambda: es.index(index=index, id=doc_id, document=doc, refresh=refresh)
+    if idempotency_key:
+        retry_call(index_call)
+    else:
+        index_call()
 
     if memory_type == "semantic" and supersedes_id:
         try:
@@ -510,11 +572,14 @@ def _rerank(
             )
         texts.append(text)
     try:
-        resp = es.inference.inference(
+        resp = retry_call(lambda: es.inference.inference(
             inference_id=RERANKER_INFERENCE_ID,
             input=texts,
             query=query,
-        )
+        ))
+    except TransientError:
+        logger.warning("rerank call failed; falling back to RRF order %s", RERANKER_INFERENCE_ID, exc_info=True)
+        return candidates[:k]
     except Exception:  # noqa: BLE001
         logger.warning("rerank call failed; falling back to RRF order", exc_info=True)
         return candidates[:k]
@@ -614,7 +679,7 @@ def _rrf_fetch(
         ),
         "_source": {"excludes": ["semantic_content"]},
     }
-    response = es.search(index=",".join(indices), body=body, ignore_unavailable=True)
+    response = retry_call(lambda: es.search(index=",".join(indices), body=body, ignore_unavailable=True))
     out: list[dict[str, Any]] = []
     for rrf_rank, hit in enumerate(response["hits"]["hits"], start=1):
         out.append(
@@ -746,7 +811,7 @@ def list_memories(
     if not include_superseded:
         query["bool"]["must_not"] = [{"exists": {"field": "superseded_by"}}]
 
-    response = es.search(
+    response = retry_call(lambda: es.search(
         index=index,
         body={
             "size": limit,
@@ -754,7 +819,7 @@ def list_memories(
             "sort": [{sort_field: "desc"}],
             "_source": {"excludes": ["semantic_content"]},
         },
-    )
+    ))
     return [
         {"id": h["_id"], "source": h["_source"]}
         for h in response["hits"]["hits"]
@@ -896,7 +961,7 @@ def core_memory(
         header, {**body, "sort": [{"created_at": "desc"}]},
         header, {**body, "sort": [{"use_count": "desc"}, {"created_at": "asc"}]},
     ]
-    responses = es.msearch(searches=searches, index=INDEX_SEMANTIC)["responses"]
+    responses = retry_call(lambda: es.msearch(searches=searches, index=INDEX_SEMANTIC))["responses"]
 
     pool: dict[str, dict[str, Any]] = {}
     for resp in responses:
@@ -934,7 +999,7 @@ def forget_memory(
     index = _index_for(memory_type)
 
     try:
-        existing = es.get(index=index, id=memory_id, source=True)
+        existing = retry_call(lambda: es.get(index=index, id=memory_id, source=True))
     except NotFoundError:
         return {"deleted": False, "reason": "not_found"}
 
@@ -981,7 +1046,7 @@ def update_procedural(
         return {"updated": False, "reason": f"invalid outcome {outcome!r}"}
 
     try:
-        existing = es.get(index=INDEX_PROCEDURAL, id=memory_id, source=True)
+        existing = retry_call(lambda: es.get(index=INDEX_PROCEDURAL, id=memory_id, source=True))
     except NotFoundError:
         return {"updated": False, "reason": "not_found"}
 

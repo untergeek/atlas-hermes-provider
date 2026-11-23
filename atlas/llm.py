@@ -14,6 +14,8 @@ from typing import Any
 
 import requests
 
+from .memory.operations import retry_call
+
 logger = logging.getLogger(__name__)
 
 
@@ -105,8 +107,16 @@ def stream_chat(
 
     tool_calls: dict[int, ToolCallAccumulator] = {}
 
-    with requests.post(url, headers=headers, json=body, stream=True, timeout=120) as resp:
-        resp.raise_for_status()
+    def _open():
+        opened = requests.post(url, headers=headers, json=body, stream=True, timeout=120)
+        try:
+            opened.raise_for_status()
+        except Exception:
+            opened.close()
+            raise
+        return opened
+
+    with retry_call(_open) as resp:
         resp.encoding = "utf-8"  # force UTF-8; EIS SSE has no explicit charset in Content-Type
         for raw_line in resp.iter_lines(decode_unicode=True):
             if not raw_line:
