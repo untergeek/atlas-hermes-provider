@@ -6,6 +6,7 @@ import os
 import re
 import statistics
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -313,7 +314,7 @@ def stub_writer(records):
     return None
 
 
-def main(argv=None, transport=None, writer=None, es=None, ov_transport=None):
+def main(argv=None, transport=None, writer=None, es=None, ov_transport=None, recall=None):
     injected_transport = transport is not None
     args = build_parser().parse_args(argv)
     if transport is None:
@@ -349,6 +350,7 @@ def main(argv=None, transport=None, writer=None, es=None, ov_transport=None):
                 ov_transport or transport,
                 transport,
             )["conflict_pairs"]
+            _finish_parity(es, args.namespace, args.user_id, transport, ov_transport, recall)
         else:
             writer(records)
         writes = 1
@@ -471,11 +473,80 @@ def build_parity_report(metrics):
         )["atlas_ms"], ".4f")
     )
     for row in ordered:
-        lines.append(row["query"] + " " + format(row["hit_rate"], ".4f"))
+        lines.append(
+            row["query"]
+            + " "
+            + format(row["hit_rate"], ".4f")
+            + " "
+            + _spearman_text(row.get("spearman"))
+        )
     lines.append("regression list")
     for query, rate in regression_queries(ordered):
         lines.append(query + " " + format(rate, ".4f"))
     return "\n".join(lines) + "\n"
+
+
+PARITY_URI = "viking://resources/work/2026-11-23-yantrikdb-atlas-migration-parity.md"
+
+
+def _spearman_text(value):
+    if value is None:
+        return "None"
+    return format(value, ".4f")
+
+
+def run_parity(es, namespace, user_id, transport, recall=None):
+    if recall is None:
+        from atlas.memory.operations import recall_memory
+
+        recall = recall_memory
+    base = os.environ.get("YANTRIKDB_URL", "").rstrip("/")
+    token = os.environ.get("YANTRIKDB_TOKEN", "")
+    url = base + "/v1/recall"
+    headers = {"Authorization": "Bearer " + token}
+    rows = []
+    for query in PARITY_QUERIES:
+        body = {"query": query, "namespace": namespace, "top_k": 10}
+        started = time.perf_counter()
+        status, payload = _retry(
+            lambda body=body: transport("POST", url, headers, body)
+        )
+        yantrikdb_ms = (time.perf_counter() - started) * 1000.0
+        results = payload.get("results") if isinstance(payload, dict) else None
+        rids = [rec["rid"] for rec in results or []]
+        started = time.perf_counter()
+        hits = _retry(
+            lambda query=query: recall(es, query=query, user_id=user_id, k=10)
+        )
+        atlas_ms = (time.perf_counter() - started) * 1000.0
+        atlas_ids = [hit["id"] for hit in hits or []]
+        rows.append(
+            {
+                "query": query,
+                "yantrikdb_rids": rids,
+                "atlas_ids": atlas_ids,
+                "hit_rate": hit_rate(rids, atlas_ids),
+                "spearman": spearman(rids, atlas_ids),
+                "yantrikdb_ms": yantrikdb_ms,
+                "atlas_ms": atlas_ms,
+            }
+        )
+    return {"queries": rows}
+
+
+def _upload_report(report, transport):
+    base = os.environ.get("OPENVIKING_ENDPOINT", "").rstrip("/")
+    token = os.environ.get("OPENVIKING_API_KEY", "")
+    url = base + "/api/v1/content/write"
+    headers = {"Authorization": "Bearer " + token}
+    body = {"uri": PARITY_URI, "content": report, "mode": "replace"}
+    return _retry(lambda: transport("POST", url, headers, body))
+
+
+def _finish_parity(es, namespace, user_id, transport, ov_transport, recall):
+    metrics = run_parity(es, namespace, user_id, transport, recall)
+    _upload_report(build_parity_report(metrics), ov_transport or transport)
+    return metrics
 
 
 if __name__ == "__main__":
