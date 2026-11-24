@@ -12,12 +12,8 @@ from typing import Any
 
 from elasticsearch import Elasticsearch
 
-from .memory.operations import (
-    forget_memory,
-    list_memories,
-    recall_memory,
-    write_memory,
-)
+from .memory.operations import forget_memory, list_memories, recall_memory, write_memory
+from .docs import get_atlas_doc, search_atlas_docs
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +224,42 @@ def tool_schemas() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "recall_docs",
+                "description": (
+                    "Search shared documents in atlas_docs (specs, findings, "
+                    "reviews — OpenViking replacement). Shared store: NOT "
+                    "filtered by user_id, any agent can read any doc."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "k": {"type": "integer", "default": 10},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_doc",
+                "description": (
+                    "GET a shared doc by document_id. Not filtered by user_id "
+                    "— orchestrator docs are readable by engineer{1,2,3}."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "document_id": {"type": "string"},
+                    },
+                    "required": ["document_id"],
+                },
+            },
+        },
     ]
 
 
@@ -343,6 +375,16 @@ def dispatch(
             steps=arguments.get("steps"),
             refresh=True,
         )
+
+    if name == "recall_docs":
+        # Shared store: user_id intentionally NOT passed (provenance only).
+        hits = search_atlas_docs(es, query=arguments["query"], k=int(arguments.get("k", 10)))
+        return {"hits": hits, "count": len(hits)}
+
+    if name == "get_doc":
+        # Shared store: no user_id filter.
+        doc = get_atlas_doc(es, document_id=arguments["document_id"])
+        return {"doc": doc, "found": doc is not None}
 
     if name == "forget_memory":
         return forget_memory(

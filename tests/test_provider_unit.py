@@ -219,10 +219,10 @@ class ProviderUnitTests(unittest.TestCase):
         self.assertEqual(by_key["user_id_default"]["env_var"], "USER_ID_DEFAULT")
 
     def test_get_tool_schemas_three_atlas_tools(self):
-        # acceptance #1
+        # acceptance #1 (extended 2026-11-24: +2 shared-doc tools)
         from atlas.tools import tool_schemas
 
         schemas = AtlasHermesMemoryProvider().get_tool_schemas()
         self.assertEqual(schemas, tool_schemas())
         names = [item["function"]["name"] for item in schemas]
-        self.assertEqual(names, ["recall_memory", "write_memory", "forget_memory"])
+        self.assertEqual(names, ["recall_memory", "write_memory", "forget_memory", "recall_docs", "get_doc"])

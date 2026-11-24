@@ -1,4 +1,4 @@
-"""acceptance #3: dispatch clamps include_catalog; schemas stay the three tools."""
+"""acceptance #3: dispatch clamps include_catalog; schemas are memory + shared-doc tools."""
 
 import unittest
 from unittest.mock import patch
@@ -8,10 +8,10 @@ from atlas.tools import dispatch, tool_schemas
 
 class ToolsDispatchTests(unittest.TestCase):
     def test_tool_schemas_three_in_order(self):
-        # acceptance #3
+        # acceptance #3 (extended 2026-11-24: +2 shared-doc tools)
         schemas = tool_schemas()
         names = [item["function"]["name"] for item in schemas]
-        self.assertEqual(names, ["recall_memory", "write_memory", "forget_memory"])
+        self.assertEqual(names, ["recall_memory", "write_memory", "forget_memory", "recall_docs", "get_doc"])
         write_types = schemas[1]["function"]["parameters"]["properties"]["memory_type"]["enum"]
         self.assertEqual(write_types, ["semantic", "procedural"])
         recall_types = schemas[0]["function"]["parameters"]["properties"]["memory_types"]["items"]["enum"]

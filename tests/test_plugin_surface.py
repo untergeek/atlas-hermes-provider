@@ -55,7 +55,7 @@ class PluginSurfaceTests(unittest.TestCase):
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertEqual(status.returncode, 0, status.stderr)
         rows = [line for line in listed.stdout.splitlines() if "atlas_hermes" in line]
-        self.assertEqual(rows, ["not enabled  user     0.1.0    atlas_hermes"])
+        self.assertEqual(rows, ["not enabled  user     0.2.0    atlas_hermes"])
         self.assertIn("not enabled", rows[0])
         self.assertIn("user", rows[0])
         self.assertIn("Provider:  yantrikdb", status.stdout)
