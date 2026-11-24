@@ -138,7 +138,7 @@ class CliTests(unittest.TestCase):
             Writer(),
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(len(recall_calls(transport)), 17)
+        self.assertEqual(len(recall_calls(transport)), 40)
         self.assertEqual(payload["preview"], ["r0", "r1"])
         self.assertEqual(payload["rids"], ["r0", "r1", "r2", "r3", "r4"])
         self.assertEqual(writer.calls, [])

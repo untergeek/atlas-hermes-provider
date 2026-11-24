@@ -1,4 +1,4 @@
-"""acceptance #2: 17-term recall union, rid dedupe, 404 fallback, plateau."""
+"""acceptance #2: 40-term recall union, rid dedupe, 404 fallback, plateau."""
 
 import json
 import os
@@ -26,6 +26,29 @@ TERMS = (
     "Velero",
     "evidence",
     "task",
+    "status",
+    "running",
+    "completed",
+    "home",
+    "ubuntu",
+    "output",
+    "json",
+    "cache",
+    "scratch",
+    "resources",
+    "exit",
+    "code",
+    "chief",
+    "important",
+    "background",
+    "process",
+    "command",
+    "input",
+    "only",
+    "review",
+    "logs",
+    "results",
+    "approved",
 )
 CONFIG_ENV = ("YANTRIKDB_URL", "YANTRIKDB_TOKEN")
 
@@ -86,7 +109,7 @@ class EnumerationTests(unittest.TestCase):
         self.assertEqual(records_url.path, "/v1/records")
         self.assertEqual(parse_qs(records_url.query)["namespace"], [NS])
         posts = recall_calls(transport)
-        self.assertEqual(len(posts), 17)
+        self.assertEqual(len(posts), 40)
         self.assertEqual([call["body"]["query"] for call in posts], list(TERMS))
         for call in posts:
             self.assertEqual(
@@ -96,15 +119,22 @@ class EnumerationTests(unittest.TestCase):
             self.assertEqual(call["headers"]["Authorization"], "Bearer test-token")
             self.assertEqual(urlparse(call["url"]).path, "/v1/recall")
         self.assertEqual(payload["rids"], ["a", "b", "c"])
-        self.assertEqual(payload["new_rids"], [2, 1] + [0] * 15)
+        self.assertEqual(payload["new_rids"], [2, 1] + [0] * 38)
         self.assertIs(payload["plateau"], True)
         self.assertEqual(payload["records_fallback"], "recall_union")
 
+    def test_terms_match_pinned_40_order(self):
+        # acceptance #2: TERMS order in migrate.py equals the 40-term pinned list
+        from migrate import TERMS as MODULE_TERMS
+
+        self.assertEqual(list(MODULE_TERMS), list(TERMS))
+        self.assertEqual(len(TERMS), 40)
+
     def test_plateau_false_when_final_term_adds_ten(self):
         # acceptance #2
-        by_term = {"task": tuple("t%d" % i for i in range(10))}
+        by_term = {TERMS[-1]: tuple("t%d" % i for i in range(10))}
         rc, payload, transport = self._run(by_term)
         self.assertEqual(rc, 0)
-        self.assertEqual(len(recall_calls(transport)), 17)
+        self.assertEqual(len(recall_calls(transport)), 40)
         self.assertEqual(payload["new_rids"][-1], 10)
         self.assertIs(payload["plateau"], False)
