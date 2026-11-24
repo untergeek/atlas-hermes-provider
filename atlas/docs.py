@@ -34,7 +34,18 @@ def get_atlas_doc(es: Elasticsearch, document_id: str) -> dict[str, Any] | None:
         resp = es.get(index=INDEX_DOCS, id=document_id)
     except NotFoundError:
         return None
-    src = resp.get("_source", {}) if isinstance(resp, dict) else {}
+    # elasticsearch-py 9 returns ObjectApiResponse (dict-like, but not dict).
+    # Read _source via attribute, fall back to dict access.
+    src = None
+    try:
+        src = resp._source  # type: ignore[attr-defined]
+    except Exception:
+        src = None
+    if not isinstance(src, dict):
+        try:
+            src = resp.get("_source", {})  # type: ignore[attr-defined]
+        except Exception:
+            src = {}
     return src or None
 
 
