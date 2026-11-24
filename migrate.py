@@ -387,9 +387,7 @@ def main(
 
             es = Elasticsearch(
                 hosts=[os.environ["ELASTICSEARCH_URL"]],
-                basic_auth=("elastic", os.environ["ELASTIC_API_KEY"]),
-                verify_certs=False,
-                ssl_show_warn=False,
+                api_key=os.environ["ELASTIC_API_KEY"],
             )
         init_atlas_docs(es)
         json.dump({"command": "init", "index": INDEX_DOCS, "status": "ok"}, sys.stdout)
@@ -462,9 +460,7 @@ def main(
 
             es = Elasticsearch(
                 hosts=[os.environ["ELASTICSEARCH_URL"]],
-                basic_auth=("elastic", os.environ["ELASTIC_API_KEY"]),
-                verify_certs=False,
-                ssl_show_warn=False,
+                api_key=os.environ["ELASTIC_API_KEY"],
             )
         if es is not None:
             init_atlas_docs(es)
