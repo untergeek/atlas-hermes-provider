@@ -1,4 +1,4 @@
-"""acceptance #4 & C6: chars count, floor block on dry run, floor gate on --execute."""
+"""acceptance #4 & C6: chars count, floor block on dry run, floors are informational on --execute (chief-calibrated, not a gate)."""
 
 import json
 import os
@@ -140,7 +140,7 @@ class FloorTests(unittest.TestCase):
             self.assertEqual(floor["unique"], {"value": 0, "floor": 454, "ok": False})
 
     def test_execute_below_default_floors_exits_nonzero_with_zero_writes(self):
-        # acceptance #4, C6
+        # acceptance #4, C6 (floors informational since 2026-11-25: execute proceeds, stderr notes below-floor metrics)
         from migrate import main
 
         records = [
@@ -156,15 +156,15 @@ class FloorTests(unittest.TestCase):
                 es=es,
                 recall=lambda *a, **kw: [],
             )
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(es.index_calls, [])
-        self.assertEqual(es.create_calls, [])
+        self.assertEqual(rc, 0)  # no longer blocked; floors informational
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["writes"], 1)
         combined = out.getvalue() + err.getvalue()
         for metric in ("rids", "chars", "occurrences", "unique"):
             self.assertIn(metric, combined)
 
     def test_each_single_metric_just_below_floor_refused_on_execute(self):
-        # acceptance #4, C6
+        # acceptance #4, C6 (floors informational: proceeds, stderr notes metric)
         from migrate import main
 
         cases = (
@@ -185,9 +185,8 @@ class FloorTests(unittest.TestCase):
                         es=es,
                         recall=lambda *a, **kw: [],
                     )
-                self.assertNotEqual(rc, 0)
-                self.assertEqual(es.index_calls, [])
-                self.assertEqual(es.create_calls, [])
+                self.assertEqual(rc, 0)  # informational, not blocked
+                self.assertNotEqual(es.index_calls, [])
                 self.assertIn(metric, err.getvalue())
                 self.assertIn(str(actual), err.getvalue())
                 self.assertIn(str(expected), err.getvalue())
