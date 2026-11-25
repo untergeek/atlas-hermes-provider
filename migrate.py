@@ -79,6 +79,7 @@ def build_parser():
     parser.add_argument("--limit", type=int)
     parser.add_argument("--dry-run", action="store_true", default=True)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--parity-uri", default=None, help="Override shared parity URI (default: ...-parity-<user-id>.md)")
     return parser
 
 
@@ -471,7 +472,7 @@ def main(
                 ov_transport or transport,
                 transport,
             )["conflict_pairs"]
-            _finish_parity(es, args.namespace, args.user_id, transport, ov_transport, recall)
+            _finish_parity(es, args.namespace, args.user_id, transport, ov_transport, recall, parity_uri=args.parity_uri)
         else:
             writer(records)
         summary["writes"] = 1
@@ -643,21 +644,25 @@ def run_parity(es, namespace, user_id, transport, recall=None):
     return {"queries": rows}
 
 
-def _upload_report(report, transport):
+def _upload_report(report, transport, parity_uri=None):
     base = os.environ.get("OPENVIKING_ENDPOINT", "").rstrip("/")
     token = os.environ.get("OPENVIKING_API_KEY", "")
     url = base + "/api/v1/content/write"
     headers = {"Authorization": "Bearer " + token}
-    body = {"uri": PARITY_URI, "content": report, "mode": "replace"}
+    uri = parity_uri or PARITY_URI
+    body = {"uri": uri, "content": report, "mode": "replace"}
     status, payload = _retry(lambda: transport("POST", url, headers, body))
     if status != 200 or not isinstance(payload, dict) or payload.get("status") != "ok":
         raise RuntimeError(f"parity report upload failed: status={status}")
     return status, payload
 
 
-def _finish_parity(es, namespace, user_id, transport, ov_transport, recall):
+def _finish_parity(es, namespace, user_id, transport, ov_transport, recall, parity_uri=None):
     metrics = run_parity(es, namespace, user_id, transport, recall)
-    _upload_report(build_parity_report(metrics), ov_transport or transport)
+    # Default: agent-namespaced parity file (never overwrite shared doc).
+    if parity_uri is None:
+        parity_uri = f"viking://resources/work/2026-11-23-yantrikdb-atlas-migration-parity-{user_id}.md"
+    _upload_report(build_parity_report(metrics), ov_transport or transport, parity_uri=parity_uri)
     return metrics
 
 

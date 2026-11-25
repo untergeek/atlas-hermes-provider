@@ -271,7 +271,7 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(len(uploads), 1)
             self.assertEqual(
                 uploads[0]["body"]["uri"],
-                "viking://resources/work/2026-11-23-yantrikdb-atlas-migration-parity.md",
+                "viking://resources/work/2026-11-23-yantrikdb-atlas-migration-parity-chief-of-staff.md",
             )
             self.assertEqual(uploads[0]["body"]["mode"], "replace")
             self.assertTrue(uploads[0]["url"].endswith("/api/v1/content/write"))
